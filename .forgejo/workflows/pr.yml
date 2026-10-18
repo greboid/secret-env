@@ -1,0 +1,16 @@
+name: pr
+
+on:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: alpine
+    steps:
+      - uses: actions/toolkit/git-checkout@master
+      - name: Build
+        run: |
+          apk add --no-cache cargo
+          cargo build --locked
+      - name: Test
+        run: cargo test --locked
