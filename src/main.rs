@@ -1,22 +1,25 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("secret-env requires Linux");
 
+use std::collections::BTreeMap;
 use std::env;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 
 const LIMIT: usize = 64 * 1024;
-const MAX_SECRETS: usize = 128;
+const MAX_SECRETS: usize = 1024;
+const MAX_SECRET_BYTES: usize = 1024 * 1024;
 const CONFIG_DIR: &str = "/etc/secret-env";
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Debug)]
 struct Config {
     path: String,
+    directory: Option<String>,
     secrets: Vec<(String, String)>,
 }
 
@@ -58,7 +61,9 @@ fn parse_config(bytes: &[u8]) -> Result<Config> {
     let mut section = "";
     let mut seen_exec = false;
     let mut seen_secrets = false;
+    let mut seen_discovery = false;
     let mut path = None;
+    let mut directory = None;
     let mut secrets = Vec::new();
     for line in text.split('\n') {
         let line = line.trim_matches([' ', '\t', '\r']);
@@ -76,6 +81,11 @@ fn parse_config(bytes: &[u8]) -> Result<Config> {
                 seen_secrets = true;
                 continue;
             }
+            "[discovery]" if !seen_discovery => {
+                section = "discovery";
+                seen_discovery = true;
+                continue;
+            }
             _ if line.starts_with('[') => return Err("invalid configuration section"),
             _ => {}
         }
@@ -87,6 +97,9 @@ fn parse_config(bytes: &[u8]) -> Result<Config> {
         }
         match section {
             "exec" if key == "path" && path.is_none() => path = Some(value.to_owned()),
+            "discovery" if key == "directory" && directory.is_none() => {
+                directory = Some(value.to_owned());
+            }
             "secrets" if valid_name(key) => {
                 if secrets.len() == MAX_SECRETS || secrets.iter().any(|(name, _)| name == key) {
                     return Err("duplicate or excessive secret mapping");
@@ -96,8 +109,12 @@ fn parse_config(bytes: &[u8]) -> Result<Config> {
             _ => return Err("invalid configuration key"),
         }
     }
+    if seen_discovery && directory.is_none() {
+        return Err("missing discovery directory");
+    }
     Ok(Config {
         path: path.ok_or("missing executable path")?,
+        directory,
         secrets,
     })
 }
@@ -116,7 +133,7 @@ fn openat(dir: i32, name: &std::ffi::CStr, flags: i32) -> Result<OwnedFd> {
     }
 }
 
-fn open_file(path: &OsStr, config: bool) -> Result<File> {
+fn open_path(path: &OsStr, is_directory: bool) -> Result<OwnedFd> {
     let bytes = path.as_bytes();
     if !valid_path(bytes) {
         return Err("invalid input path");
@@ -129,15 +146,32 @@ fn open_file(path: &OsStr, config: bool) -> Result<File> {
         let flags = if parts.peek().is_some() {
             directory
         } else {
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
+            libc::O_RDONLY
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC
+                | libc::O_NONBLOCK
+                | if is_directory { libc::O_DIRECTORY } else { 0 }
         };
         fd = openat(fd.as_raw_fd(), &part, flags)?;
     }
+    Ok(fd)
+}
+
+fn regular_file(fd: OwnedFd) -> Result<File> {
     let file = File::from(fd);
-    let metadata = file.metadata().map_err(|_| "cannot inspect input file")?;
-    if !metadata.is_file() {
+    if !file
+        .metadata()
+        .map_err(|_| "cannot inspect input file")?
+        .is_file()
+    {
         return Err("input must be a regular file");
     }
+    Ok(file)
+}
+
+fn open_file(path: &OsStr, config: bool) -> Result<File> {
+    let file = regular_file(open_path(path, false)?)?;
+    let metadata = file.metadata().map_err(|_| "cannot inspect input file")?;
     // geteuid has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
     if config && ((metadata.uid() != 0 && metadata.uid() != uid) || metadata.mode() & 0o022 != 0) {
@@ -159,6 +193,136 @@ fn read_bounded(file: impl Read, prefix: &[u8]) -> Result<Vec<u8>> {
         return Err("input exceeds size limit");
     }
     Ok(buf)
+}
+
+struct Directory(*mut libc::DIR);
+
+impl Directory {
+    fn open(path: &OsStr) -> Result<Self> {
+        let fd = open_path(path, true)?;
+        // fdopendir takes ownership only on success; otherwise OwnedFd closes fd.
+        let stream = unsafe { libc::fdopendir(fd.as_raw_fd()) };
+        if stream.is_null() {
+            return Err("cannot read discovery directory");
+        }
+        let _ = fd.into_raw_fd();
+        Ok(Self(stream))
+    }
+
+    fn next_name(&mut self) -> Result<Option<CString>> {
+        // readdir borrows storage from the live stream. Copy it before the next call.
+        // Clearing errno distinguishes end-of-directory from an error.
+        unsafe {
+            *libc::__errno_location() = 0;
+            let entry = libc::readdir(self.0);
+            if entry.is_null() {
+                return if *libc::__errno_location() == 0 {
+                    Ok(None)
+                } else {
+                    Err("cannot read discovery directory")
+                };
+            }
+            Ok(Some(CStr::from_ptr((*entry).d_name.as_ptr()).to_owned()))
+        }
+    }
+
+    fn open_file(&self, name: &CStr) -> Result<File> {
+        // The stream owns a live directory descriptor until Drop.
+        let fd = unsafe { libc::dirfd(self.0) };
+        regular_file(openat(
+            fd,
+            name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )?)
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        // This stream was returned by fdopendir and is closed exactly once.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+fn insert_secret(
+    secrets: &mut BTreeMap<String, CString>,
+    total: &mut usize,
+    name: &str,
+    file: File,
+) -> Result<()> {
+    if secrets.len() == MAX_SECRETS {
+        return Err("excessive secret count");
+    }
+    let mut value = read_bounded(file, format!("{name}=").as_bytes())?;
+    value.push(0);
+    *total += value.len();
+    if *total > MAX_SECRET_BYTES {
+        return Err("secrets exceed aggregate size limit");
+    }
+    secrets.insert(
+        name.to_owned(),
+        CString::from_vec_with_nul(value).map_err(|_| "secret contains a NUL byte")?,
+    );
+    Ok(())
+}
+
+fn load_secrets(config: &Config) -> Result<BTreeMap<String, CString>> {
+    let mut secrets = BTreeMap::new();
+    let mut total = 0;
+    if let Some(path) = &config.directory {
+        let mut directory = Directory::open(OsStr::new(path))?;
+        let mut count = 0;
+        while let Some(entry) = directory.next_name()? {
+            if matches!(entry.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            count += 1;
+            if count > MAX_SECRETS {
+                return Err("excessive discovery entry count");
+            }
+            let name = entry
+                .to_str()
+                .map_err(|_| "invalid discovered secret name")?;
+            if !valid_name(name) {
+                return Err("invalid discovered secret name");
+            }
+            let file = directory.open_file(&entry)?;
+            if config.secrets.iter().any(|(key, _)| key == name) {
+                continue;
+            }
+            if secrets.contains_key(name) {
+                return Err("duplicate discovered secret name");
+            }
+            insert_secret(&mut secrets, &mut total, name, file)?;
+        }
+    }
+    for (name, path) in &config.secrets {
+        insert_secret(
+            &mut secrets,
+            &mut total,
+            name,
+            open_file(OsStr::new(path), false)?,
+        )?;
+    }
+    Ok(secrets)
+}
+
+fn build_environment(
+    secrets: BTreeMap<String, CString>,
+    inherited: impl Iterator<Item = (OsString, OsString)>,
+) -> Result<Vec<CString>> {
+    let mut environment = Vec::new();
+    for (key, value) in inherited {
+        if key.to_str().is_some_and(|name| secrets.contains_key(name)) {
+            continue;
+        }
+        let mut entry = key.into_vec();
+        entry.push(b'=');
+        entry.extend(value.into_vec());
+        environment.push(CString::new(entry).map_err(|_| "invalid inherited environment")?);
+    }
+    environment.extend(secrets.into_values());
+    Ok(environment)
 }
 
 fn harden() -> Result<()> {
@@ -232,27 +396,7 @@ fn run() -> Result<()> {
     for arg in std::iter::once(name).chain(app_args) {
         argv.push(CString::new(arg.into_vec()).map_err(|_| "invalid argument")?);
     }
-    let mut environment = Vec::new();
-    for (key, value) in env::vars_os() {
-        if config
-            .secrets
-            .iter()
-            .any(|(name, _)| key.as_bytes() == name.as_bytes())
-        {
-            continue;
-        }
-        let mut entry = key.into_vec();
-        entry.push(b'=');
-        entry.extend(value.into_vec());
-        environment.push(CString::new(entry).map_err(|_| "invalid inherited environment")?);
-    }
-    for (name, path) in &config.secrets {
-        let prefix = format!("{name}=");
-        let mut value = read_bounded(open_file(OsStr::new(path), false)?, prefix.as_bytes())?;
-        value.push(0);
-        environment
-            .push(CString::from_vec_with_nul(value).map_err(|_| "secret contains a NUL byte")?);
-    }
+    let environment = build_environment(load_secrets(&config)?, env::vars_os())?;
     let mut argv_ptrs: Vec<_> = argv.iter().map(|s| s.as_ptr()).collect();
     argv_ptrs.push(std::ptr::null());
     let mut env_ptrs: Vec<_> = environment.iter().map(|s| s.as_ptr()).collect();
