@@ -269,7 +269,12 @@ fn insert_secret(
 fn load_secrets(config: &Config) -> Result<BTreeMap<String, CString>> {
     let mut secrets = BTreeMap::new();
     let mut total = 0;
-    if let Some(path) = &config.directory {
+    // A missing discovery directory supplies no secrets, so one image config
+    // serves containers with and without them.
+    let directory = config.directory.as_ref().filter(|path| {
+        !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    });
+    if let Some(path) = directory {
         let mut directory = Directory::open(OsStr::new(path))?;
         let mut count = 0;
         while let Some(entry) = directory.next_name()? {

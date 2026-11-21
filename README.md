@@ -48,7 +48,9 @@ its filenames determine which environment variables are overwritten.
 - An absent discovered name leaves any inherited variable unchanged.
 - An empty file sets an empty value, replacing any inherited value.
 - Values are read verbatim, including trailing newlines; NUL bytes are rejected.
-- The configured directory must exist and be readable. An empty directory is valid.
+- A missing directory supplies no secrets, so the same configuration works for
+  containers without any. An existing directory must be readable, and an empty
+  one is valid.
 - Invalid filenames, symlinks, subdirectories, other non-regular entries and file
   open errors fail startup, including entries whose names have explicit mappings.
 - Discovery runs once at startup. Do not modify the directory during loading;

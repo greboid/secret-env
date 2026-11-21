@@ -214,7 +214,22 @@ fn empty_and_missing_discovery_directories() {
     assert!(load_secrets(&fixture.config()).unwrap().is_empty());
     let mut config = fixture.config();
     config.directory = Some(fixture.0.join("missing").to_str().unwrap().to_owned());
+    assert!(load_secrets(&config).unwrap().is_empty());
+    config.directory = Some(
+        fixture
+            .0
+            .join("missing/nested")
+            .to_str()
+            .unwrap()
+            .to_owned(),
+    );
+    assert!(load_secrets(&config).unwrap().is_empty());
+    config.secrets = vec![(
+        "TOKEN".to_owned(),
+        fixture.0.join("absent").to_str().unwrap().to_owned(),
+    )];
     assert!(load_secrets(&config).is_err());
+    config.secrets.clear();
     config.directory = Some(fixture.write("file", b"not a directory"));
     assert!(load_secrets(&config).is_err());
 }
