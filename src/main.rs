@@ -20,6 +20,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 struct Config {
     path: String,
     directory: Option<String>,
+    required: bool,
     secrets: Vec<(String, String)>,
 }
 
@@ -64,6 +65,7 @@ fn parse_config(bytes: &[u8]) -> Result<Config> {
     let mut seen_discovery = false;
     let mut path = None;
     let mut directory = None;
+    let mut required = None;
     let mut secrets = Vec::new();
     for line in text.split('\n') {
         let line = line.trim_matches([' ', '\t', '\r']);
@@ -92,19 +94,30 @@ fn parse_config(bytes: &[u8]) -> Result<Config> {
         let (key, value) = line.split_once('=').ok_or("invalid configuration entry")?;
         let key = key.trim_matches([' ', '\t']);
         let value = value.trim_matches([' ', '\t']);
-        if !valid_path(value.as_bytes()) {
-            return Err("invalid configuration path");
-        }
+        let path_value = || {
+            if valid_path(value.as_bytes()) {
+                Ok(value.to_owned())
+            } else {
+                Err("invalid configuration path")
+            }
+        };
         match section {
-            "exec" if key == "path" && path.is_none() => path = Some(value.to_owned()),
+            "exec" if key == "path" && path.is_none() => path = Some(path_value()?),
             "discovery" if key == "directory" && directory.is_none() => {
-                directory = Some(value.to_owned());
+                directory = Some(path_value()?);
+            }
+            "discovery" if key == "required" && required.is_none() => {
+                required = Some(match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err("invalid configuration value"),
+                });
             }
             "secrets" if valid_name(key) => {
                 if secrets.len() == MAX_SECRETS || secrets.iter().any(|(name, _)| name == key) {
                     return Err("duplicate or excessive secret mapping");
                 }
-                secrets.push((key.to_owned(), value.to_owned()));
+                secrets.push((key.to_owned(), path_value()?));
             }
             _ => return Err("invalid configuration key"),
         }
@@ -115,6 +128,7 @@ fn parse_config(bytes: &[u8]) -> Result<Config> {
     Ok(Config {
         path: path.ok_or("missing executable path")?,
         directory,
+        required: required.unwrap_or(false),
         secrets,
     })
 }
@@ -133,7 +147,39 @@ fn openat(dir: i32, name: &std::ffi::CStr, flags: i32) -> Result<OwnedFd> {
     }
 }
 
-fn open_path(path: &OsStr, is_directory: bool) -> Result<OwnedFd> {
+fn trusted(metadata: &std::fs::Metadata) -> bool {
+    // geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    (metadata.uid() == 0 || metadata.uid() == uid) && metadata.mode() & 0o022 == 0
+}
+
+// Checks the type through an O_PATH descriptor first, so device or other
+// special files are never opened for reading.
+fn open_entry(dir: i32, name: &CStr, is_directory: bool) -> Result<File> {
+    let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let probe = File::from(openat(dir, name, libc::O_PATH | flags)?)
+        .metadata()
+        .map_err(|_| "cannot inspect input file")?;
+    if is_directory && !probe.is_dir() {
+        return Err("input must be a directory");
+    }
+    if !is_directory && !probe.is_file() {
+        return Err("input must be a regular file");
+    }
+    let kind = if is_directory { libc::O_DIRECTORY } else { 0 };
+    let file = File::from(openat(
+        dir,
+        name,
+        libc::O_RDONLY | libc::O_NONBLOCK | kind | flags,
+    )?);
+    let opened = file.metadata().map_err(|_| "cannot inspect input file")?;
+    if (opened.dev(), opened.ino()) != (probe.dev(), probe.ino()) {
+        return Err("input changed while opening");
+    }
+    Ok(file)
+}
+
+fn open_path(path: &OsStr, is_directory: bool) -> Result<File> {
     let bytes = path.as_bytes();
     if !valid_path(bytes) {
         return Err("invalid input path");
@@ -143,38 +189,18 @@ fn open_path(path: &OsStr, is_directory: bool) -> Result<OwnedFd> {
     let mut parts = bytes[1..].split(|b| *b == b'/').peekable();
     while let Some(part) = parts.next() {
         let part = CString::new(part).map_err(|_| "invalid input path")?;
-        let flags = if parts.peek().is_some() {
-            directory
-        } else {
-            libc::O_RDONLY
-                | libc::O_NOFOLLOW
-                | libc::O_CLOEXEC
-                | libc::O_NONBLOCK
-                | if is_directory { libc::O_DIRECTORY } else { 0 }
-        };
-        fd = openat(fd.as_raw_fd(), &part, flags)?;
+        if parts.peek().is_none() {
+            return open_entry(fd.as_raw_fd(), &part, is_directory);
+        }
+        fd = openat(fd.as_raw_fd(), &part, directory)?;
     }
-    Ok(fd)
-}
-
-fn regular_file(fd: OwnedFd) -> Result<File> {
-    let file = File::from(fd);
-    if !file
-        .metadata()
-        .map_err(|_| "cannot inspect input file")?
-        .is_file()
-    {
-        return Err("input must be a regular file");
-    }
-    Ok(file)
+    Err("invalid input path")
 }
 
 fn open_file(path: &OsStr, config: bool) -> Result<File> {
-    let file = regular_file(open_path(path, false)?)?;
+    let file = open_path(path, false)?;
     let metadata = file.metadata().map_err(|_| "cannot inspect input file")?;
-    // geteuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    if config && ((metadata.uid() != 0 && metadata.uid() != uid) || metadata.mode() & 0o022 != 0) {
+    if config && !trusted(&metadata) {
         return Err("unsafe configuration ownership or permissions");
     }
     Ok(file)
@@ -199,7 +225,11 @@ struct Directory(*mut libc::DIR);
 
 impl Directory {
     fn open(path: &OsStr) -> Result<Self> {
-        let fd = open_path(path, true)?;
+        let dir = open_path(path, true)?;
+        if !trusted(&dir.metadata().map_err(|_| "cannot inspect input file")?) {
+            return Err("unsafe discovery ownership or permissions");
+        }
+        let fd = OwnedFd::from(dir);
         // fdopendir takes ownership only on success; otherwise OwnedFd closes fd.
         let stream = unsafe { libc::fdopendir(fd.as_raw_fd()) };
         if stream.is_null() {
@@ -229,11 +259,18 @@ impl Directory {
     fn open_file(&self, name: &CStr) -> Result<File> {
         // The stream owns a live directory descriptor until Drop.
         let fd = unsafe { libc::dirfd(self.0) };
-        regular_file(openat(
-            fd,
-            name,
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-        )?)
+        let file = open_entry(fd, name, false)?;
+        // Any owner is accepted: the trusted directory controls which names exist.
+        if file
+            .metadata()
+            .map_err(|_| "cannot inspect input file")?
+            .mode()
+            & 0o022
+            != 0
+        {
+            return Err("unsafe discovery permissions");
+        }
+        Ok(file)
     }
 }
 
@@ -271,9 +308,16 @@ fn load_secrets(config: &Config) -> Result<BTreeMap<String, CString>> {
     let mut total = 0;
     // A missing discovery directory supplies no secrets, so one image config
     // serves containers with and without them.
-    let directory = config.directory.as_ref().filter(|path| {
-        !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
-    });
+    let directory = match &config.directory {
+        Some(path) if matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound) =>
+        {
+            if config.required {
+                return Err("discovery directory not found");
+            }
+            None
+        }
+        other => other.as_ref(),
+    };
     if let Some(path) = directory {
         let mut directory = Directory::open(OsStr::new(path))?;
         let mut count = 0;
@@ -333,7 +377,8 @@ fn build_environment(
 fn harden() -> Result<()> {
     // These Linux APIs take no borrowed pointers except the initialized rlimit.
     unsafe {
-        if libc::getuid() != libc::geteuid() || libc::getgid() != libc::getegid() {
+        // AT_SECURE covers setuid, setgid and file capabilities.
+        if libc::getauxval(libc::AT_SECURE) != 0 {
             return Err("privileged invocation is unsupported");
         }
         let limit = libc::rlimit {

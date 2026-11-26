@@ -10,6 +10,11 @@ fn grammar() {
     assert_eq!(config.directory.as_deref(), Some("/run/secrets"));
     assert_eq!(config.secrets, vec![("A".to_owned(), "/run/a".to_owned())]);
     assert!(parse_config(b"[exec]\npath=/bin/app\n[discovery]\ndirectory=/run/secrets").is_ok());
+    assert!(!config.required);
+    for (value, expected) in [("true", true), ("false", false)] {
+        let text = format!("[exec]\npath=/a\n[discovery]\ndirectory=/d\nrequired={value}");
+        assert_eq!(parse_config(text.as_bytes()).unwrap().required, expected);
+    }
     for text in [
         "",
         "[exec]\npath=/a\npath=/b",
@@ -27,6 +32,10 @@ fn grammar() {
         "[exec]\npath=/a\n[discovery]\ndirectory=/a\ndirectory=/b",
         "[exec]\npath=/a\n[discovery]\ndirectory=/a\n[discovery]",
         "[exec]\npath=/a\n[discovery]\ndirectory=/a/../b",
+        "[exec]\npath=/a\n[discovery]\ndirectory=/a\nrequired=yes",
+        "[exec]\npath=/a\n[discovery]\ndirectory=/a\nrequired=true\nrequired=true",
+        "[exec]\npath=/a\n[discovery]\nrequired=true",
+        "[exec]\npath=/a\n[secrets]\nA=relative",
     ] {
         assert!(parse_config(text.as_bytes()).is_err());
     }
@@ -140,6 +149,7 @@ impl Fixture {
         Config {
             path: "/bin/app".to_owned(),
             directory: Some(self.0.to_str().unwrap().to_owned()),
+            required: false,
             secrets: Vec::new(),
         }
     }
@@ -215,6 +225,9 @@ fn empty_and_missing_discovery_directories() {
     let mut config = fixture.config();
     config.directory = Some(fixture.0.join("missing").to_str().unwrap().to_owned());
     assert!(load_secrets(&config).unwrap().is_empty());
+    config.required = true;
+    assert!(load_secrets(&config).is_err());
+    config.required = false;
     config.directory = Some(
         fixture
             .0
@@ -343,4 +356,30 @@ fn secret_content_and_aggregate_limits() {
         ));
     }
     assert!(load_secrets(&config).is_err());
+}
+
+#[test]
+fn discovery_rejects_unsafe_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let path = fixture.write("TOKEN", b"value");
+    assert!(load_secrets(&fixture.config()).is_ok());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o622)).unwrap();
+    assert!(load_secrets(&fixture.config()).is_err());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(load_secrets(&fixture.config()).is_err());
+    std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(load_secrets(&fixture.config()).is_ok());
+}
+
+#[test]
+fn special_files_are_not_opened() {
+    // Opening a FIFO for reading without O_NONBLOCK would block; the O_PATH probe never opens it.
+    let fixture = Fixture::new();
+    let fifo = CString::new(fixture.0.join("FIFO").as_os_str().as_bytes()).unwrap();
+    // fifo is a NUL-terminated pathname in the isolated fixture directory.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert!(open_file(OsStr::new(fixture.0.join("FIFO").to_str().unwrap()), false).is_err());
+    assert!(open_file(OsStr::new("/dev/null"), false).is_err());
 }
